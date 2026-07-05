@@ -384,6 +384,16 @@ def nnUNet_predict_image(file_in: Union[str, Path, Nifti1Image], file_out, task_
 
     use_gpu = str(device).startswith("cuda")
 
+    # --- speedup instrumentation ---------------------------------------------------------------
+    # Per-stage wall-clock for THIS task, written to <out_dir>/timing.json (always on, cheap).
+    # run_totalseg.py runs each task with capture_output=True, so the existing "Resampled in .."/
+    # "Predicted in .." prints are swallowed; this sidecar survives that and gives the real split
+    # (resample-in vs predict vs resample-out vs save) needed to decide where to optimize.
+    _ts_timing = {"task": output_task_name, "device": str(device),
+                  "nr_threads_resampling": nr_threads_resampling,
+                  "nr_threads_saving": nr_threads_saving}
+    _ts_t0 = time.time()
+
     if not isinstance(file_in, Nifti1Image):
         file_in = Path(file_in)
         if str(file_in).endswith(".nii") or str(file_in).endswith(".nii.gz"):
@@ -532,6 +542,9 @@ def nnUNet_predict_image(file_in: Union[str, Path, Nifti1Image], file_out, task_
             if verbose:
                 print(f"  from shape {img_in.shape} to shape {img_in_rsp.shape}")
             if not quiet: print(f"  Resampled in {time.time() - st:.2f}s")
+            _ts_timing["resample_in"] = round(time.time() - st, 2)
+            _ts_timing["shape_in"] = list(img_in_shape)
+            _ts_timing["shape_rsp"] = list(img_in_rsp.shape)
         else:
             img_in_rsp = img_in
 
@@ -660,6 +673,8 @@ def nnUNet_predict_image(file_in: Union[str, Path, Nifti1Image], file_out, task_
                 print("WARNING: Using reference seg instead of prediction for testing.")
                 shutil.copy(Path("tests") / "reference_files" / "example_seg_lung_vessels.nii.gz", tmp_dir / "s01.nii.gz")
         if not quiet: print(f"  Predicted in {time.time() - st:.2f}s")
+        _ts_timing["predict"] = round(time.time() - st, 2)
+        _ts_timing["n_models"] = len(task_id) if isinstance(task_id, (list, tuple)) else 1
 
         # Combine image subparts back to one image
         if do_triple_split:
@@ -752,6 +767,7 @@ def nnUNet_predict_image(file_in: Union[str, Path, Nifti1Image], file_out, task_
                                          metric=stats_aggregation, 
                                          normalized_intensities=normalized_intensities)
             if not quiet: print(f"  calculated in {time.time()-st:.2f}s")
+            _ts_timing["stats"] = round(time.time() - st, 2)
 
         if resample is not None and not save_lowres:
             if not quiet: print("Resampling...")
@@ -791,6 +807,7 @@ def nnUNet_predict_image(file_in: Union[str, Path, Nifti1Image], file_out, task_
                                         order=0, dtype=np.uint8, nr_cpus=nr_threads_resampling,
                                         force_affine=img_in.affine, use_gpu=use_gpu)
             if not quiet: print(f"  Resampled in {time.time() - st_resampling:.2f}s")
+            _ts_timing["resample_out"] = round(time.time() - st_resampling, 2)
 
         if verbose: print("Undoing canonical...")
         img_pred = undo_canonical(img_pred, img_in_orig)
@@ -927,6 +944,7 @@ def nnUNet_predict_image(file_in: Union[str, Path, Nifti1Image], file_out, task_
                             pool.close()
                             pool.join()
             if not quiet: print(f"  Saved in {time.time() - st:.2f}s")
+            _ts_timing["save"] = round(time.time() - st, 2)
 
             # Postprocessing single files
             #    (these not directly transferable to multilabel)
@@ -951,5 +969,19 @@ def nnUNet_predict_image(file_in: Union[str, Path, Nifti1Image], file_out, task_
                 if not quiet: print("Creating skin.nii.gz")
                 skin = extract_skin(img_in_orig, nib.load(file_out / "body.nii.gz"))
                 nib.save(skin, file_out / "skin.nii.gz")
+
+    # --- speedup instrumentation: write the per-stage split next to the output (best-effort) ----
+    _ts_timing["total"] = round(time.time() - _ts_t0, 2)
+    if not quiet:
+        print(f"  [TS_TIMING] {_ts_timing}")
+    try:
+        if file_out is not None:  # inner crop/cascade calls pass file_out=None -> no sidecar
+            _tdir = file_out if file_out.is_dir() else file_out.parent
+            _tdir.mkdir(parents=True, exist_ok=True)
+            import json as _json
+            with open(_tdir / "timing.json", "w") as _fh:
+                _json.dump(_ts_timing, _fh, indent=2)
+    except Exception:
+        pass  # instrumentation must never fail a real run
 
     return img_out, img_in_orig, stats
