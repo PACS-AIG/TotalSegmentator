@@ -501,7 +501,7 @@ def nnUNet_predict_image(file_in: Union[str, Path, Nifti1Image], file_out, task_
                 crop_mask_img = crop
                 
             if crop_mask_img.get_fdata().sum() == 0:
-                if not quiet: 
+                if not quiet:
                     print("INFO: Crop is empty. Returning empty segmentation.")
                 img_out = nib.Nifti1Image(np.zeros(img_in.shape, dtype=np.uint8), img_in.affine)
                 img_out = add_label_map_to_nifti(img_out, label_map)
@@ -517,8 +517,14 @@ def nnUNet_predict_image(file_in: Union[str, Path, Nifti1Image], file_out, task_
                             nib.save(nib.Nifti1Image(empty_img, img_in.affine), file_out / f"{roi_name}.nii.gz")
                         if nora_tag != "None":
                             subprocess.call(f"/opt/nora/src/node/nora -p {nora_tag} --add {file_out} --addtag atlas", shell=True)
-                    return img_out, img_in_orig, None
-                
+                # An empty crop must ALWAYS short-circuit to an empty segmentation — including the
+                # internal crop/cascade sub-calls that pass file_out=None. Previously the return sat
+                # inside `if file_out is not None`, so those sub-calls fell through to crop_to_mask;
+                # get_bbox_from_mask then found no foreground and returned the FULL-image bbox, so the
+                # task resampled the entire volume to its (fine) spacing -> minutes of resampling then
+                # OOM (e.g. `teeth` on an abdomen scan with no skull in the FOV).
+                return img_out, img_in_orig, None
+
             img_in, bbox = crop_to_mask(img_in, crop_mask_img, addon=crop_addon, dtype=np.int32, verbose=verbose)
             if cascade:
                 cascade, _ = crop_to_mask(cascade, crop_mask_img, addon=crop_addon, dtype=np.uint8, verbose=verbose)
