@@ -15,6 +15,7 @@ import torch
 from totalsegmentator.statistics import get_basic_statistics, get_radiomics_features_for_entire_dir
 from totalsegmentator.libs import download_pretrained_weights
 from totalsegmentator.config import setup_nnunet, setup_totalseg, increase_prediction_counter
+from totalsegmentator import fast_config, fast_predict
 from totalsegmentator.config import send_usage_stats, set_license_number, has_valid_license_offline
 from totalsegmentator.config import get_config_key, set_config_key
 from totalsegmentator.map_to_binary import class_map
@@ -891,14 +892,25 @@ def totalsegmentator(input: Union[str, Path, Nifti1Image], output: Union[str, Pa
                 crop_trainer = "nnUNetTrainer"
                 crop_task = "body"
             download_pretrained_weights(crop_model_task)
-            
-            organ_seg, _, _ = nnUNet_predict_image(input, None, crop_model_task, model="3d_fullres", folds=[0],
-                                trainer=crop_trainer, tta=False, multilabel_image=True, resample=crop_spacing,
-                                crop=None, crop_path=None, task_name=crop_task, nora_tag="None", preview=False,
-                                save_binary=False, nr_threads_resampling=nr_thr_resamp, nr_threads_saving=1,
-                                crop_addon=None, output_type=output_type, statistics=False,
-                                quiet=quiet, verbose=verbose, test=0, skip_saving=False, device=device,
-                                debug=debug, resampling_order=resampling_order)
+
+            # The rough segmentation depends only on the image and these settings, yet every task that
+            # crops runs it again. Keep it for the next task on the same image (fast_predict.crop_cache_*).
+            crop_key, organ_seg = None, None
+            if fast_config.crop_cache_enabled():
+                crop_key = fast_predict.crop_cache_key(
+                    input, (crop_model_task, crop_spacing, crop_trainer, crop_task, resampling_order, device))
+                organ_seg = fast_predict.crop_cache_get(crop_key)
+                if organ_seg is not None and verbose:
+                    print("  (reusing the rough segmentation of this image)")
+            if organ_seg is None:
+                organ_seg, _, _ = nnUNet_predict_image(input, None, crop_model_task, model="3d_fullres", folds=[0],
+                                    trainer=crop_trainer, tta=False, multilabel_image=True, resample=crop_spacing,
+                                    crop=None, crop_path=None, task_name=crop_task, nora_tag="None", preview=False,
+                                    save_binary=False, nr_threads_resampling=nr_thr_resamp, nr_threads_saving=1,
+                                    crop_addon=None, output_type=output_type, statistics=False,
+                                    quiet=quiet, verbose=verbose, test=0, skip_saving=False, device=device,
+                                    debug=debug, resampling_order=resampling_order)
+                fast_predict.crop_cache_put(crop_key, organ_seg)
             class_map_inv = {v: k for k, v in class_map[crop_task].items()}
             
         else:
@@ -909,11 +921,20 @@ def totalsegmentator(input: Union[str, Path, Nifti1Image], output: Union[str, Pa
             class_map_inv = {v: k for k, v in class_map[crop_model].items()}
 
         crop_mask = np.zeros(organ_seg.shape, dtype=np.uint8)
-        organ_seg_data = organ_seg.get_fdata()
+        # the labels compare the same as uint8 as they do as float64; get_fdata() would also leave a
+        # float64 copy cached on the image for as long as the crop cache keeps it
+        organ_seg_data = np.asanyarray(organ_seg.dataobj) if fast_config.fast_enabled() else organ_seg.get_fdata()
         # roi_subset_crop = [map_to_total[roi] if roi in map_to_total else roi for roi in roi_subset]
         roi_subset_crop = crop if crop is not None else roi_subset
-        for roi in roi_subset_crop:
-            crop_mask[organ_seg_data == class_map_inv[roi]] = 1
+        crop_ids = [class_map_inv[roi] for roi in roi_subset_crop]
+        one_pass = fast_config.fast_enabled() and organ_seg_data.dtype == np.uint8 and max(crop_ids, default=0) < 256
+        if one_pass:    # one table lookup instead of a full-volume comparison per class: the same mask
+            wanted = np.zeros(256, dtype=np.uint8)
+            wanted[crop_ids] = 1
+            crop_mask = wanted[organ_seg_data]
+        else:
+            for roi in roi_subset_crop:
+                crop_mask[organ_seg_data == class_map_inv[roi]] = 1
         crop_mask = nib.Nifti1Image(crop_mask, organ_seg.affine)
         crop_addon = [20,20,20] if crop_model is None else crop_addon  # default to 20,20,20 for roi_subset
         crop = crop_mask
@@ -975,7 +996,15 @@ def totalsegmentator(input: Union[str, Path, Nifti1Image], output: Union[str, Pa
                             resampling_order=resampling_order, plans=plans,
                             vertebrae_body_mask=vertebrae_body_mask, output_task_name=task,
                             use_cropped_logits_resampling=higher_order_resampling)
-    seg = seg_img.get_fdata().astype(np.uint8)
+    seg = None
+    if fast_config.fast_enabled():
+        # The label map as it is. get_fdata() would build a float64 copy of it (8 bytes a voxel) and leave
+        # that cached on the image this function returns; only the statistics below read `seg` at all.
+        seg_native = np.asanyarray(seg_img.dataobj)
+        if seg_native.dtype == np.uint8:
+            seg = seg_native.copy() if statistics else seg_native
+    if seg is None:
+        seg = seg_img.get_fdata().astype(np.uint8)
 
     try:
         # this can result in error if running multiple processes in parallel because all try to write the same file.

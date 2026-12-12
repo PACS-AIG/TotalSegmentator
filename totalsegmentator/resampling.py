@@ -10,6 +10,8 @@ import nibabel as nib
 from scipy import ndimage
 from joblib import Parallel, delayed
 
+from totalsegmentator import fast_config, fast_resample
+
 cupy_available = importlib.util.find_spec("cupy") is not None
 cucim_available = importlib.util.find_spec("cucim") is not None
 
@@ -37,6 +39,11 @@ def resample_img(img, zoom=0.5, order=0, nr_cpus=-1):
         return ndimage.zoom(img[:, :, :, grad_idx], zoom, mode="nearest", order=order)
 
     dim = len(img.shape)
+
+    if dim == 3 and fast_config.fast_resample_enabled():
+        # A 3D volume is a single job for the pool below, so nr_cpus never sped it up (it only splits
+        # a 4th dimension). fast_resample.zoom returns ndimage.zoom's values, bit for bit, on threads.
+        return fast_resample.zoom(img, zoom, order=order, n_threads=fast_config.resample_threads(nr_cpus))
 
     # Add dimensions to make each input 4D
     if dim == 2:
@@ -221,7 +228,16 @@ def change_spacing(img_in, new_spacing=1.25, target_shape=None, order=0, nr_cpus
 
     Note: Only works properly if affine is all 0 except for diagonal and offset (=no rotation and sheering)
     """
-    data = img_in.get_fdata()  # quite slow
+    data = None
+    if (order == 0 and dtype is not None and not nnunet_resample and not crop_resample
+            and not (cupy_available and cucim_available and use_gpu) and fast_config.fast_resample_enabled()):
+        # Nearest neighbour only copies voxels, so a label map can stay in its own integer type
+        # instead of going to float64 and back: the same values with an eighth of the memory traffic.
+        native = np.asanyarray(img_in.dataobj)
+        if native.ndim == 3 and native.dtype.kind in "iu" and native.dtype == np.dtype(dtype):
+            data = native
+    if data is None:
+        data = img_in.get_fdata()  # quite slow
     old_shape = np.array(data.shape)
     img_spacing = np.array(img_in.header.get_zooms())
 
@@ -287,7 +303,7 @@ def change_spacing(img_in, new_spacing=1.25, target_shape=None, order=0, nr_cpus
         new_data[new_data < 1e-4] = 0
 
     if dtype is not None:
-        new_data = new_data.astype(dtype)
+        new_data = new_data.astype(dtype, copy=False)
 
     if force_affine is not None:
         new_affine = force_affine

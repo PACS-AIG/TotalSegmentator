@@ -8,6 +8,8 @@ import subprocess
 import nibabel as nib
 import numpy as np
 
+from totalsegmentator import fast_config
+
 
 def add_label_map_to_nifti(img_in, label_map):
     """
@@ -18,7 +20,11 @@ def add_label_map_to_nifti(img_in, label_map):
 
     returns: nifti image
     """
-    data = img_in.get_fdata()
+    # The voxels are only read to name the labels when no label map is given, yet get_fdata() builds a
+    # float64 copy of the whole image (8 bytes a voxel: 1.7 GB for an 826-slice CT's label map) and
+    # leaves it cached on the image for as long as the caller keeps it. The fast path skips that.
+    if label_map is None or not fast_config.fast_enabled():
+        data = img_in.get_fdata()
 
     if label_map is None:
         label_map = {idx+1: f"L{val}" for idx, val in enumerate(np.unique(data)[1:])}

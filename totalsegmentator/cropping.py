@@ -7,11 +7,34 @@ import numpy as np
 import nibabel as nib
 import nibabel.processing
 
+from totalsegmentator import fast_config
+
+
+def _foreground_extent(mask, outside_value):
+    """[first, last] foreground index along each axis of a 3D mask, or None without foreground: what
+    np.where(mask > outside_value) gives through its minima and maxima, from two passes over the
+    mask instead of three int64 coordinate arrays as long as the foreground."""
+    foreground = mask > outside_value
+    plane = foreground.any(axis=2)
+    hits = [np.flatnonzero(plane.any(axis=1)), np.flatnonzero(plane.any(axis=0)),
+            np.flatnonzero(foreground.any(axis=(0, 1)))]
+    if len(hits[0]) == 0:
+        return None
+    return [[int(h[0]), int(h[-1])] for h in hits]
+
 
 def get_bbox_from_mask(mask, outside_value=-900, addon=0):
     if type(addon) is int:
         addon = [addon] * 3
-    if (mask > outside_value).sum() == 0:
+    extent = _foreground_extent(mask, outside_value) if fast_config.fast_enabled() and mask.ndim == 3 else False
+    if extent:
+        minzidx = extent[0][0] - addon[0]
+        maxzidx = extent[0][1] + 1 + addon[0]
+        minxidx = extent[1][0] - addon[1]
+        maxxidx = extent[1][1] + 1 + addon[1]
+        minyidx = extent[2][0] - addon[2]
+        maxyidx = extent[2][1] + 1 + addon[2]
+    elif extent is None or (mask > outside_value).sum() == 0:
         print("WARNING: Could not crop because no foreground detected")
         minzidx, maxzidx = 0, mask.shape[0]
         minxidx, maxxidx = 0, mask.shape[1]
@@ -94,7 +117,13 @@ def crop_to_mask(img_in, mask_img, addon=[0,0,0], dtype=None, verbose=False):
     # mask_img = nibabel.processing.resample_from_to(mask_img, img_in, order=0)
     # print(f"  after: {mask_img.shape}")
 
-    mask = mask_img.get_fdata()
+    mask = None
+    if fast_config.fast_enabled():
+        native = np.asanyarray(mask_img.dataobj)
+        if native.dtype.kind in "iub":      # an integer mask compares the same without a float64 copy
+            mask = native
+    if mask is None:
+        mask = mask_img.get_fdata()
 
     addon = (np.array(addon) / img_in.header.get_zooms()).astype(int)  # mm to voxels
     bbox = get_bbox_from_mask(mask, outside_value=0, addon=addon)
@@ -124,10 +153,18 @@ def crop_to_mask_nifti(img_path, mask_path, out_path, addon=[0,0,0], dtype=None,
     return bbox
 
 
-def undo_crop(img, ref_img, bbox):
+def undo_crop(img, ref_img, bbox, keep_dtype=False):
     """
     Fit the image which was cropped by bbox back into the shape of ref_img.
+
+    keep_dtype: an integer image (a label map) stays in its own type instead of becoming float64:
+                the same values in an eighth of the memory. Off by default, as upstream returns float64.
     """
+    data = np.asanyarray(img.dataobj) if keep_dtype else None
+    if data is not None and data.dtype.kind in "iu":
+        img_out = np.zeros(ref_img.shape, dtype=data.dtype)
+        img_out[bbox[0][0]:bbox[0][1], bbox[1][0]:bbox[1][1], bbox[2][0]:bbox[2][1]] = data
+        return nib.Nifti1Image(img_out, ref_img.affine)
     img_out = np.zeros(ref_img.shape)
     img_out[bbox[0][0]:bbox[0][1], bbox[1][0]:bbox[1][1], bbox[2][0]:bbox[2][1]] = img.get_fdata()
     return nib.Nifti1Image(img_out, ref_img.affine)

@@ -23,6 +23,7 @@ from nibabel.nifti1 import Nifti1Image
 import torch
 
 from totalsegmentator.libs import nostdout
+from totalsegmentator import fast_config, fast_predict
 
 # --- monkey-patch snippet (custom trainers) --- #
 from nnunetv2.utilities.find_class_by_name import recursive_find_python_class
@@ -500,7 +501,12 @@ def nnUNet_predict_image(file_in: Union[str, Path, Nifti1Image], file_out, task_
             else:
                 crop_mask_img = crop
                 
-            if crop_mask_img.get_fdata().sum() == 0:
+            _crop_native = np.asanyarray(crop_mask_img.dataobj) if fast_config.fast_enabled() else None
+            if _crop_native is not None and _crop_native.dtype.kind in "ub":
+                crop_is_empty = not _crop_native.any()   # an unsigned mask sums to zero only when all zero
+            else:
+                crop_is_empty = crop_mask_img.get_fdata().sum() == 0
+            if crop_is_empty:
                 if not quiet:
                     print("INFO: Crop is empty. Returning empty segmentation.")
                 img_out = nib.Nifti1Image(np.zeros(img_in.shape, dtype=np.uint8), img_in.affine)
@@ -554,11 +560,6 @@ def nnUNet_predict_image(file_in: Union[str, Path, Nifti1Image], file_out, task_
         else:
             img_in_rsp = img_in
 
-        nib.save(img_in_rsp, tmp_dir / "s01_0000.nii.gz")
-
-        if cascade:
-            nib.save(cascade, tmp_dir / "s01_0001.nii.gz")
-
         # todo important: change
         nr_voxels_thr = 512*512*900
         # nr_voxels_thr = 256*256*900
@@ -571,18 +572,6 @@ def nnUNet_predict_image(file_in: Union[str, Path, Nifti1Image], file_out, task_
             do_triple_split = True
         if cascade:
             do_triple_split = False
-        if do_triple_split:
-            if not quiet: print("Splitting into subparts...")
-            img_parts = ["s01", "s02", "s03"]
-            third = img_in_rsp.shape[2] // 3
-            margin = 20  # set margin with fixed values to avoid rounding problem if using percentage of third
-            img_in_rsp_data = img_in_rsp.get_fdata()
-            nib.save(nib.Nifti1Image(img_in_rsp_data[:, :, :third+margin], img_in_rsp.affine),
-                    tmp_dir / "s01_0000.nii.gz")
-            nib.save(nib.Nifti1Image(img_in_rsp_data[:, :, third+1-margin:third*2+margin], img_in_rsp.affine),
-                    tmp_dir / "s02_0000.nii.gz")
-            nib.save(nib.Nifti1Image(img_in_rsp_data[:, :, third*2+1-margin:], img_in_rsp.affine),
-                    tmp_dir / "s03_0000.nii.gz")
 
         if task_name in ["total", "total_v3"] and resample is not None and resample[0] < 3.0:
             # overall speedup for 15mm model roughly 11% (GPU) and 100% (CPU)
@@ -593,104 +582,149 @@ def nnUNet_predict_image(file_in: Union[str, Path, Nifti1Image], file_out, task_
         else:
             step_size = 0.5
 
+        # only compute model parts containing the roi subset
+        if multimodel and roi_subset is not None:
+            part_names = []
+            new_task_id = []
+            for part_name, part_map in class_map_parts.items():
+                if any(organ in roi_subset for organ in part_map.values()):
+                    # get taskid associated to model part_name
+                    map_partname_to_taskid = {v:k for k,v in map_taskid_to_partname.items()}
+                    new_task_id.append(map_partname_to_taskid[part_name])
+                    part_names.append(part_name)
+            task_id = new_task_id
+            if verbose:
+                print(f"Computing parts: {part_names} based on the provided roi_subset")
+
+        # The predict stage. The fast path does it in this process (totalsegmentator/fast_predict.py: no
+        # temp NIfTI files, no worker processes, argmax on the inference device) and returns the very
+        # image the file-based path below loads at its end; it says so before predicting anything when
+        # a model or an input is not one it reproduces, and the file-based path runs instead.
         st = time.time()
-        if multimodel:  # if running multiple models
+        img_pred = None
+        if fast_config.fast_inference_enabled() and test == 0 and save_probabilities is None:
+            try:
+                img_pred = fast_predict.predict_stage(
+                    img_in_rsp=img_in_rsp, cascade=cascade, task_id=task_id, multimodel=multimodel,
+                    do_triple_split=do_triple_split, model=model, folds=folds, trainer=trainer, tta=tta,
+                    plans=plans, device=device, quiet=quiet, verbose=verbose, step_size=step_size,
+                    use_cropped_logits_resampling=use_cropped_logits_resampling, tmp_dir=tmp_dir,
+                    class_map_parts=class_map_parts if multimodel else None,
+                    map_taskid_to_partname=map_taskid_to_partname if multimodel else None,
+                    class_map_inv={v: k for k, v in class_map[task_name].items()} if multimodel else None,
+                    timing=_ts_timing)
+            except fast_predict.FastPathUnsupported as why:
+                if verbose: print(f"  in-process inference not used ({why}); using the file-based path")
+            except Exception:
+                if debug:
+                    print(f"Error during prediction for input: {file_in}, task: {task_name}, task_id: {task_id}")
+                raise
+        _ts_timing["inference_path"] = "in_process" if img_pred is not None else "files"
+        if img_pred is not None:
+            _predict_seconds = time.time() - st
+        else:
+            nib.save(img_in_rsp, tmp_dir / "s01_0000.nii.gz")
 
-            # only compute model parts containing the roi subset
-            if roi_subset is not None:
-                part_names = []
-                new_task_id = []
-                for part_name, part_map in class_map_parts.items():
-                    if any(organ in roi_subset for organ in part_map.values()):
-                        # get taskid associated to model part_name
-                        map_partname_to_taskid = {v:k for k,v in map_taskid_to_partname.items()}
-                        new_task_id.append(map_partname_to_taskid[part_name])
-                        part_names.append(part_name)
-                task_id = new_task_id
-                if verbose:
-                    print(f"Computing parts: {part_names} based on the provided roi_subset")
+            if cascade:
+                nib.save(cascade, tmp_dir / "s01_0001.nii.gz")
 
-            if test == 0:
-                class_map_inv = {v: k for k, v in class_map[task_name].items()}
-                (tmp_dir / "parts").mkdir(exist_ok=True)
-                seg_combined = {}
-                # iterate over subparts of image
-                for img_part in img_parts:
-                    img_shape = nib.load(tmp_dir / f"{img_part}_0000.nii.gz").shape
-                    seg_combined[img_part] = np.zeros(img_shape, dtype=np.uint8)
-                # Run several tasks and combine results into one segmentation
-                for idx, tid in enumerate(task_id):
-                    if not quiet: print(f"Predicting part {idx+1} of {len(task_id)} ...")
+            if do_triple_split:
+                if not quiet: print("Splitting into subparts...")
+                img_parts = ["s01", "s02", "s03"]
+                third = img_in_rsp.shape[2] // 3
+                margin = 20  # set margin with fixed values to avoid rounding problem if using percentage of third
+                img_in_rsp_data = img_in_rsp.get_fdata()
+                nib.save(nib.Nifti1Image(img_in_rsp_data[:, :, :third+margin], img_in_rsp.affine),
+                        tmp_dir / "s01_0000.nii.gz")
+                nib.save(nib.Nifti1Image(img_in_rsp_data[:, :, third+1-margin:third*2+margin], img_in_rsp.affine),
+                        tmp_dir / "s02_0000.nii.gz")
+                nib.save(nib.Nifti1Image(img_in_rsp_data[:, :, third*2+1-margin:], img_in_rsp.affine),
+                        tmp_dir / "s03_0000.nii.gz")
+
+            st = time.time()
+            if multimodel:  # if running multiple models
+                if test == 0:
+                    class_map_inv = {v: k for k, v in class_map[task_name].items()}
+                    (tmp_dir / "parts").mkdir(exist_ok=True)
+                    seg_combined = {}
+                    # iterate over subparts of image
+                    for img_part in img_parts:
+                        img_shape = nib.load(tmp_dir / f"{img_part}_0000.nii.gz").shape
+                        seg_combined[img_part] = np.zeros(img_shape, dtype=np.uint8)
+                    # Run several tasks and combine results into one segmentation
+                    for idx, tid in enumerate(task_id):
+                        if not quiet: print(f"Predicting part {idx+1} of {len(task_id)} ...")
+                        try:
+                            with nostdout(verbose):
+                                # nnUNet_predict(tmp_dir, tmp_dir, tid, model, folds, trainer, tta,
+                                #                nr_threads_resampling, nr_threads_saving)
+                                nnUNetv2_predict(tmp_dir, tmp_dir, tid, model, folds, trainer, tta,
+                                                 nr_threads_resampling, nr_threads_saving,
+                                                 plans=plans, device=device, quiet=quiet, step_size=step_size,
+                                                 save_probabilities_path=save_probabilities,
+                                                 use_cropped_logits_resampling=use_cropped_logits_resampling)
+                        except Exception as e:
+                            if debug:
+                                print(f"Error during prediction for input: {file_in}, task: {task_name}, task_id: {tid}, part: {idx+1}/{len(task_id)}")
+                            raise
+                        # iterate over models (different sets of classes)
+                        # Map part-model labels to the final TotalSegmentator labels with a
+                        # lookup table. This avoids per-label boolean masks and reduces
+                        # runtime for "total" from about 3min to 2min 45s.
+                        part_map = class_map_parts[map_taskid_to_partname[tid]]
+                        lut = np.zeros(max(part_map.keys()) + 1, dtype=np.uint8)
+                        for jdx, class_name in part_map.items():
+                            lut[jdx] = class_map_inv[class_name]
+                        for img_part in img_parts:
+                            (tmp_dir / f"{img_part}.nii.gz").rename(tmp_dir / "parts" / f"{img_part}_{tid}.nii.gz")
+                            seg = np.asanyarray(nib.load(tmp_dir / "parts" / f"{img_part}_{tid}.nii.gz").dataobj).astype(np.uint8)
+
+                            if seg.size > 0 and seg.max() >= len(lut):
+                                lut = np.pad(lut, (0, int(seg.max()) + 1 - len(lut)), mode="constant")
+                            mapped_seg = lut[seg]
+                            np.copyto(seg_combined[img_part], mapped_seg, where=mapped_seg != 0)
+                    # iterate over subparts of image
+                    for img_part in img_parts:
+                        nib.save(nib.Nifti1Image(seg_combined[img_part], img_in_rsp.affine), tmp_dir / f"{img_part}.nii.gz")
+                elif test == 1:
+                    print("WARNING: Using reference seg instead of prediction for testing.")
+                    shutil.copy(Path("tests") / "reference_files" / "example_seg.nii.gz", tmp_dir / "s01.nii.gz")
+            else:
+                if not quiet: print("Predicting...")
+                if test == 0:
                     try:
                         with nostdout(verbose):
-                            # nnUNet_predict(tmp_dir, tmp_dir, tid, model, folds, trainer, tta,
+                            # nnUNet_predict(tmp_dir, tmp_dir, task_id, model, folds, trainer, tta,
                             #                nr_threads_resampling, nr_threads_saving)
-                            nnUNetv2_predict(tmp_dir, tmp_dir, tid, model, folds, trainer, tta,
+                            nnUNetv2_predict(tmp_dir, tmp_dir, task_id, model, folds, trainer, tta,
                                              nr_threads_resampling, nr_threads_saving,
                                              plans=plans, device=device, quiet=quiet, step_size=step_size,
                                              save_probabilities_path=save_probabilities,
                                              use_cropped_logits_resampling=use_cropped_logits_resampling)
                     except Exception as e:
                         if debug:
-                            print(f"Error during prediction for input: {file_in}, task: {task_name}, task_id: {tid}, part: {idx+1}/{len(task_id)}")
+                            print(f"Error during prediction for input: {file_in}, task: {task_name}, task_id: {task_id}")
                         raise
-                    # iterate over models (different sets of classes)
-                    # Map part-model labels to the final TotalSegmentator labels with a
-                    # lookup table. This avoids per-label boolean masks and reduces
-                    # runtime for "total" from about 3min to 2min 45s.
-                    part_map = class_map_parts[map_taskid_to_partname[tid]]
-                    lut = np.zeros(max(part_map.keys()) + 1, dtype=np.uint8)
-                    for jdx, class_name in part_map.items():
-                        lut[jdx] = class_map_inv[class_name]
-                    for img_part in img_parts:
-                        (tmp_dir / f"{img_part}.nii.gz").rename(tmp_dir / "parts" / f"{img_part}_{tid}.nii.gz")
-                        seg = np.asanyarray(nib.load(tmp_dir / "parts" / f"{img_part}_{tid}.nii.gz").dataobj).astype(np.uint8)
+                # elif test == 2:
+                #     print("WARNING: Using reference seg instead of prediction for testing.")
+                #     shutil.copy(Path("tests") / "reference_files" / "example_seg_fast.nii.gz", tmp_dir / f"s01.nii.gz")
+                elif test == 3:
+                    print("WARNING: Using reference seg instead of prediction for testing.")
+                    shutil.copy(Path("tests") / "reference_files" / "example_seg_lung_vessels.nii.gz", tmp_dir / "s01.nii.gz")
+            _predict_seconds = time.time() - st
 
-                        if seg.size > 0 and seg.max() >= len(lut):
-                            lut = np.pad(lut, (0, int(seg.max()) + 1 - len(lut)), mode="constant")
-                        mapped_seg = lut[seg]
-                        np.copyto(seg_combined[img_part], mapped_seg, where=mapped_seg != 0)
-                # iterate over subparts of image
-                for img_part in img_parts:
-                    nib.save(nib.Nifti1Image(seg_combined[img_part], img_in_rsp.affine), tmp_dir / f"{img_part}.nii.gz")
-            elif test == 1:
-                print("WARNING: Using reference seg instead of prediction for testing.")
-                shutil.copy(Path("tests") / "reference_files" / "example_seg.nii.gz", tmp_dir / "s01.nii.gz")
-        else:
-            if not quiet: print("Predicting...")
-            if test == 0:
-                try:
-                    with nostdout(verbose):
-                        # nnUNet_predict(tmp_dir, tmp_dir, task_id, model, folds, trainer, tta,
-                        #                nr_threads_resampling, nr_threads_saving)
-                        nnUNetv2_predict(tmp_dir, tmp_dir, task_id, model, folds, trainer, tta,
-                                         nr_threads_resampling, nr_threads_saving,
-                                         plans=plans, device=device, quiet=quiet, step_size=step_size,
-                                         save_probabilities_path=save_probabilities,
-                                         use_cropped_logits_resampling=use_cropped_logits_resampling)
-                except Exception as e:
-                    if debug:
-                        print(f"Error during prediction for input: {file_in}, task: {task_name}, task_id: {task_id}")
-                    raise
-            # elif test == 2:
-            #     print("WARNING: Using reference seg instead of prediction for testing.")
-            #     shutil.copy(Path("tests") / "reference_files" / "example_seg_fast.nii.gz", tmp_dir / f"s01.nii.gz")
-            elif test == 3:
-                print("WARNING: Using reference seg instead of prediction for testing.")
-                shutil.copy(Path("tests") / "reference_files" / "example_seg_lung_vessels.nii.gz", tmp_dir / "s01.nii.gz")
-        if not quiet: print(f"  Predicted in {time.time() - st:.2f}s")
-        _ts_timing["predict"] = round(time.time() - st, 2)
+            # Combine image subparts back to one image
+            if do_triple_split:
+                combined_img = np.zeros(img_in_rsp.shape, dtype=np.uint8)
+                combined_img[:,:,:third] = nib.load(tmp_dir / "s01.nii.gz").get_fdata()[:,:,:-margin]
+                combined_img[:,:,third:third*2] = nib.load(tmp_dir / "s02.nii.gz").get_fdata()[:,:,margin-1:-margin]
+                combined_img[:,:,third*2:] = nib.load(tmp_dir / "s03.nii.gz").get_fdata()[:,:,margin-1:]
+                nib.save(nib.Nifti1Image(combined_img, img_in_rsp.affine), tmp_dir / "s01.nii.gz")
+
+            img_pred = nib.load(tmp_dir / "s01.nii.gz")
+        if not quiet: print(f"  Predicted in {_predict_seconds:.2f}s")
+        _ts_timing["predict"] = round(_predict_seconds, 2)
         _ts_timing["n_models"] = len(task_id) if isinstance(task_id, (list, tuple)) else 1
-
-        # Combine image subparts back to one image
-        if do_triple_split:
-            combined_img = np.zeros(img_in_rsp.shape, dtype=np.uint8)
-            combined_img[:,:,:third] = nib.load(tmp_dir / "s01.nii.gz").get_fdata()[:,:,:-margin]
-            combined_img[:,:,third:third*2] = nib.load(tmp_dir / "s02.nii.gz").get_fdata()[:,:,margin-1:-margin]
-            combined_img[:,:,third*2:] = nib.load(tmp_dir / "s03.nii.gz").get_fdata()[:,:,margin-1:]
-            nib.save(nib.Nifti1Image(combined_img, img_in_rsp.affine), tmp_dir / "s01.nii.gz")
-
-        img_pred = nib.load(tmp_dir / "s01.nii.gz")
 
         # Currently only relevant for T304 (appendicular bones)
         img_pred = remove_auxiliary_labels(img_pred, task_name)
@@ -820,12 +854,16 @@ def nnUNet_predict_image(file_in: Union[str, Path, Nifti1Image], file_out, task_
 
         if crop is not None:
             if verbose: print("Undoing cropping...")
-            img_pred = undo_crop(img_pred, img_in_orig, bbox)
+            img_pred = undo_crop(img_pred, img_in_orig, bbox, keep_dtype=fast_config.fast_enabled())
 
         if not save_lowres:
             check_if_shape_and_affine_identical(img_in_orig, img_pred)
 
-        img_data = img_pred.get_fdata().astype(np.uint8)
+        _native = np.asanyarray(img_pred.dataobj) if fast_config.fast_enabled() else None
+        if _native is not None and _native.dtype == np.uint8:
+            img_data = _native.copy()                    # uint8 labels: the values float64 would carry
+        else:
+            img_data = img_pred.get_fdata().astype(np.uint8)
         if save_binary:
             img_data = (img_data > 0).astype(np.uint8)
 
@@ -980,6 +1018,7 @@ def nnUNet_predict_image(file_in: Union[str, Path, Nifti1Image], file_out, task_
     _ts_timing["total"] = round(time.time() - _ts_t0, 2)
     if not quiet:
         print(f"  [TS_TIMING] {_ts_timing}")
+    fast_config.log_timing(_ts_timing)   # TOTALSEG_TIMING_LOG: in-memory calls write no timing.json
     try:
         if file_out is not None:  # inner crop/cascade calls pass file_out=None -> no sidecar
             _tdir = file_out if file_out.is_dir() else file_out.parent
